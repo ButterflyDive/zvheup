@@ -1,0 +1,237 @@
+"""交易流水 CSV 导入/导出模块。
+
+CSV 列（表头，第一行）：
+    fund_code, action, date, amount, shares, nav, fee, channel, note
+
+- action: buy/卖出/买入/sell 均可识别
+- amount / shares / nav：给出任意两个即可，导入时自动补全
+- channel：购买渠道（支付宝/理财通等）
+支持中文表头。
+
+全量备份与恢复由 ``backup_service`` 提供；``export_backup_zip`` 仅保留兼容入口。
+"""
+
+from __future__ import annotations
+
+import io
+import logging
+
+import pandas as pd
+
+from .models import (
+    ACTION_BUY,
+    ACTION_DIVIDEND,
+    ACTION_REINVEST,
+    ACTION_SELL,
+    Transaction,
+)
+
+logger = logging.getLogger(__name__)
+
+# 标准列顺序
+CSV_COLUMNS = [
+    "fund_code", "action", "date", "amount", "shares", "nav",
+    "fee", "channel", "note",
+]
+
+COLUMN_ALIASES = {
+    "基金代码": "fund_code", "代码": "fund_code",
+    "操作": "action", "方向": "action", "类型": "action", "买卖": "action",
+    "日期": "date", "成交日期": "date", "交易日期": "date",
+    "金额": "amount", "成交金额": "amount", "买入金额": "amount",
+    "份额": "shares", "成交份额": "shares",
+    "净值": "nav", "成交净值": "nav", "单位净值": "nav",
+    "手续费": "fee", "费用": "fee",
+    "渠道": "channel", "平台": "channel", "购买渠道": "channel",
+    "备注": "note",
+}
+
+# 操作方向识别
+_ACTION_MAP = {
+    "buy": ACTION_BUY, "买入": ACTION_BUY, "买": ACTION_BUY,
+    "申购": ACTION_BUY, "定投": ACTION_BUY, "b": ACTION_BUY,
+    "sell": ACTION_SELL, "卖出": ACTION_SELL, "卖": ACTION_SELL,
+    "赎回": ACTION_SELL, "s": ACTION_SELL,
+    "dividend": ACTION_DIVIDEND, "分红": ACTION_DIVIDEND,
+    "现金分红": ACTION_DIVIDEND, "d": ACTION_DIVIDEND,
+    "reinvest": ACTION_REINVEST, "红利再投资": ACTION_REINVEST,
+    "再投资": ACTION_REINVEST, "r": ACTION_REINVEST,
+}
+
+
+def build_template_dataframe() -> pd.DataFrame:
+    """带示例的交易流水模板。"""
+    samples = [
+        {"fund_code": "011612", "action": "买入", "date": "2025-01-02",
+         "amount": 1000, "shares": "", "nav": 1.5000, "fee": 0,
+         "channel": "支付宝", "note": "定投"},
+        {"fund_code": "011612", "action": "买入", "date": "2025-02-08",
+         "amount": 1000, "shares": "", "nav": 1.4200, "fee": 0,
+         "channel": "支付宝", "note": "加仓"},
+        {"fund_code": "011612", "action": "卖出", "date": "2025-06-10",
+         "amount": "", "shares": 500, "nav": 1.6000, "fee": 0,
+         "channel": "支付宝", "note": "止盈一部分"},
+        {"fund_code": "270042", "action": "买入", "date": "2025-03-01",
+         "amount": 2000, "shares": "", "nav": 8.0000, "fee": 0,
+         "channel": "理财通", "note": ""},
+        {"fund_code": "011612", "action": "分红", "date": "2025-04-15",
+         "amount": 50.00, "shares": "", "nav": "", "fee": 0,
+         "channel": "支付宝", "note": "现金分红"},
+        {"fund_code": "011612", "action": "红利再投资", "date": "2025-05-20",
+         "amount": "", "shares": 34.48, "nav": 1.4500, "fee": 0,
+         "channel": "支付宝", "note": "红利再投资"},
+    ]
+    return pd.DataFrame(samples, columns=CSV_COLUMNS)
+
+
+def template_csv_bytes() -> bytes:
+    return build_template_dataframe().to_csv(index=False).encode("utf-8-sig")
+
+
+def _normalize_columns(df: pd.DataFrame) -> pd.DataFrame:
+    renamed = {}
+    for col in df.columns:
+        key = str(col).strip()
+        if key in CSV_COLUMNS:
+            renamed[col] = key
+        elif key in COLUMN_ALIASES:
+            renamed[col] = COLUMN_ALIASES[key]
+    return df.rename(columns=renamed)
+
+
+def _to_float(value):
+    if value is None:
+        return None
+    s = str(value).strip().replace(",", "").replace("%", "")
+    if s == "" or s.lower() == "nan":
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def _clean_str(value):
+    if value is None:
+        return ""
+    s = str(value)
+    # 对称剥离导出侧公式防护前缀：仅当去掉前导单引号后命中危险前缀
+    # （含前导空白）才剥离，避免误伤以单引号开头的普通文本（如 'hello'）
+    if s.startswith("'") and s[1:].lstrip(" ").startswith(_FORMULA_PREFIXES):
+        s = s[1:]
+    s = s.strip()
+    return "" if s.lower() == "nan" else s
+
+
+def _parse_action(value) -> str | None:
+    s = str(value).strip().lower()
+    return _ACTION_MAP.get(s)
+
+
+def parse_transactions_csv(source: bytes | str | io.BytesIO) -> tuple[list[Transaction], list[str]]:
+    """解析交易流水 CSV，返回 (transactions, 错误信息)。"""
+    errors: list[str] = []
+
+    if isinstance(source, (bytes, bytearray)):
+        buf = io.BytesIO(source)
+        df = None
+        for enc in ("utf-8-sig", "utf-8", "gbk"):
+            try:
+                buf.seek(0)
+                df = pd.read_csv(buf, dtype=str, encoding=enc)
+                break
+            except Exception:  # noqa: BLE001
+                logger.debug("CSV 编码 %s 失败", enc, exc_info=True)
+                continue
+        if df is None:
+            return [], ["无法解析 CSV 文件编码，请另存为 UTF-8 或 GBK。"]
+    else:
+        df = pd.read_csv(source, dtype=str)
+
+    df = _normalize_columns(df)
+
+    required = {"fund_code", "action", "date"}
+    if not required.issubset(df.columns):
+        return [], [
+            "缺少必要列：至少需要 fund_code（基金代码）、action（买入/卖出）、date（日期）。"
+        ]
+
+    transactions: list[Transaction] = []
+    for idx, row in df.iterrows():
+        line = int(idx) + 2
+        code = _clean_str(row.get("fund_code"))
+        if not code:
+            errors.append(f"第 {line} 行：基金代码为空，已跳过。")
+            continue
+
+        action = _parse_action(row.get("action"))
+        if action is None:
+            errors.append(f"第 {line} 行（{code}）：无法识别操作方向，已跳过。")
+            continue
+
+        date = _clean_str(row.get("date"))
+        if not date:
+            errors.append(f"第 {line} 行（{code}）：日期为空，已跳过。")
+            continue
+
+        amount = _to_float(row.get("amount"))
+        shares = _to_float(row.get("shares"))
+        nav = _to_float(row.get("nav"))
+
+        tx = Transaction(
+            fund_code=code, action=action, date=date,
+            amount=amount, shares=shares, nav=nav,
+            fee=_to_float(row.get("fee")) or 0.0,
+            channel=_clean_str(row.get("channel")),
+            note=_clean_str(row.get("note")),
+        )
+        tx.normalize()
+
+        if not tx.is_valid():
+            errors.append(
+                f"第 {line} 行（{code}）：交易信息不足"
+                f"（买入需金额、卖出需份额、分红需金额、再投资需份额），已跳过。")
+            continue
+        transactions.append(tx)
+
+    if not transactions and not errors:
+        errors.append("CSV 中没有可导入的交易记录。")
+    return transactions, errors
+
+
+# CSV 公式注入（CWE-1236）危险前缀：Excel/WPS 会把以这些字符开头的单元格
+# 当公式执行（如 =HYPERLINK(...) / DDE），导出时须转义。
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _sanitize_csv_cell(value):
+    """导出侧公式注入防护：危险开头的字符串单元格前缀单引号。
+
+    仅处理字符串单元格（数值列不受影响）；只作用于导出路径。
+    前导空白后命中危险前缀同样转义（Excel/WPS 会忽略前导空格再解析公式，
+    如 `` =HYPERLINK(...)`` 仍会被当公式执行）。导入侧 ``_clean_str`` 对称
+    剥离该前缀，保证导出→导入往返不改变原始文本。
+    """
+    if isinstance(value, str) and value.lstrip(" ").startswith(_FORMULA_PREFIXES):
+        return "'" + value
+    return value
+
+
+def transactions_to_csv_bytes(transactions: list[Transaction]) -> bytes:
+    """导出交易流水为 CSV（自由文本单元格做公式注入防护）。"""
+    rows = []
+    for t in transactions:
+        d = t.to_dict()
+        rows.append({c: _sanitize_csv_cell(d.get(c, "")) for c in CSV_COLUMNS})
+    df = pd.DataFrame(rows, columns=CSV_COLUMNS)
+    return df.to_csv(index=False).encode("utf-8-sig")
+
+
+def export_backup_zip() -> bytes:
+    """兼容入口：委托 ``backup_service`` 导出格式 v2（含净值历史）。
+
+    旧版 5 个 CSV 的 ZIP 不再生成；保留函数名供既有调用方使用。
+    """
+    from .backup_service import export_backup_zip as _export
+
+    return _export()

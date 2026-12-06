@@ -1,0 +1,85 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 2
+    cooldown:
+      default-days: 7
+    groups:
+      github-actions:
+        patterns: ["*"]
+
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 2
+    cooldown:
+      default-days: 7
+    groups:
+      docker:
+        patterns: ["*"]
+    ignore:
+      # 基础镜像大版本（node 22→26、python 3.11→3.15）必须人工验证后再升，
+      # 自动提 PR 只允许 digest 与 minor/patch 级更新
+      - dependency-name: node
+        update-types: ["version-update:semver-major"]
+      - dependency-name: python
+        update-types: ["version-update:semver-major"]
+      - dependency-name: public.ecr.aws/docker/library/node
+        update-types: ["version-update:semver-major"]
+      - dependency-name: public.ecr.aws/docker/library/python
+        update-types: ["version-update:semver-major"]
+
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 3
+    cooldown:
+      default-days: 7
+    groups:
+      python-minor-patch:
+        update-types: ["minor", "patch"]
+    ignore:
+      # 所有 major 一律手动评估：major 基本等于一次迁移（React 19 / Tailwind 4 /
+      # recharts 3 / TypeScript 7 / pandas 3 ...），自动 PR 只会制造噪音。
+      # Dependabot 的安全更新不受 ignore 限制，漏洞仍会自动提 PR。
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+
+  - package-ecosystem: npm
+    directory: /frontend
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 3
+    cooldown:
+      default-days: 7
+    groups:
+      frontend-minor-patch:
+        update-types: ["minor", "patch"]
+    ignore:
+      # 所有 major 一律手动评估：major 基本等于一次迁移（React 19 / Tailwind 4 /
+      # recharts 3 / TypeScript 7 / pandas 3 ...），自动 PR 只会制造噪音。
+      # Dependabot 的安全更新不受 ignore 限制，漏洞仍会自动提 PR。
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+
+  - package-ecosystem: npm
+    directory: /desktop
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 2
+    cooldown:
+      default-days: 7
+    groups:
+      desktop-minor-patch:
+        update-types: ["minor", "patch"]
+    ignore:
+      # 所有 major 一律手动评估：major 基本等于一次迁移（React 19 / Tailwind 4 /
+      # recharts 3 / TypeScript 7 / pandas 3 ...），自动 PR 只会制造噪音。
+      # Dependabot 的安全更新不受 ignore 限制，漏洞仍会自动提 PR。
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
